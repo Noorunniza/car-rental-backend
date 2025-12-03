@@ -1,20 +1,25 @@
-# app/main.py  (or wherever your FastAPI app lives)
+# app/main.py
 from fastapi import FastAPI, Depends, Query, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import text
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
+import json
+import os
 
-from .db import SessionLocal
+from .db import SessionLocal, engine, Base
 from .models import Car
 from .schemas import CarOut
 
 app = FastAPI(title="Car Rental API")
 
-# ⭐ Enable CORS so frontend (3000) can call backend (8000)
+# ⭐ Create tables if missing
+Base.metadata.create_all(bind=engine)
+
+# ⭐ Enable CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],     # allow all origins (for development)
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -27,6 +32,42 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+# ⭐ AUTO LOAD DATA FROM JSON (runs only when DB is empty)
+def load_initial_data():
+    db = SessionLocal()
+
+    # If data already exists, skip
+    if db.query(Car).first():
+        db.close()
+        return
+
+    json_path = os.path.join(os.path.dirname(__file__), "..", "car-results.json")
+
+    if not os.path.exists(json_path):
+        print("❌ car-results.json not found")
+        return
+
+    with open(json_path, "r", encoding="utf-8") as f:
+        cars = json.load(f)
+
+    for item in cars:
+        car = Car(
+            make=item.get("make"),
+            model=item.get("model"),
+            price_per_day=item.get("price_per_day"),
+            car_type=item.get("car_type"),
+            location=item.get("location")
+        )
+        db.add(car)
+
+    db.commit()
+    db.close()
+    print("✅ Initial car data loaded.")
+
+load_initial_data()
+
 
 
 @app.get("/")
@@ -47,7 +88,6 @@ def search_cars(
 ):
     query = db.query(Car)
 
-    # Apply filters
     if q:
         q_like = f"%{q}%"
         query = query.filter(
@@ -65,18 +105,20 @@ def search_cars(
     if price_max:
         query = query.filter(Car.price_per_day <= price_max)
 
-    # Pagination
     offset = (page - 1) * per_page
     cars = query.offset(offset).limit(per_page).all()
 
     return cars
-# ⭐ CAR DETAILS API (Add this)
+
+
 @app.get("/car/{car_id}", response_model=CarOut)
 def get_car(car_id: int, db: Session = Depends(get_db)):
     car = db.query(Car).filter(Car.id == car_id).first()
     if not car:
-        return {"error": "Car not found"}
+        raise HTTPException(status_code=404, detail="Car not found")
     return car
+
+
 @app.get("/locations")
 def get_locations(
     q: Optional[str] = Query(None, min_length=1),
@@ -87,7 +129,6 @@ def get_locations(
         return []
 
     q_like = f"%{q}%"
-
     sql = text("""
         SELECT DISTINCT location
         FROM cars
@@ -99,28 +140,14 @@ def get_locations(
     rows = db.execute(sql, {"q": q_like, "limit": limit}).fetchall()
 
     results = []
-
     for r in rows:
         loc = r[0]
         lowered = loc.lower()
 
-        # SAFE airport check
-        if (
-            " airport" in lowered or
-            lowered.endswith("airport") or
-            "international airport" in lowered
-        ):
+        if (" airport" in lowered or lowered.endswith("airport")):
             icon = "airport"
-
-        # SAFE city check
-        elif (
-            " city" in lowered or
-            lowered.endswith("city") or
-            " downtown" in lowered
-        ):
+        elif (" city" in lowered or lowered.endswith("city") or " downtown" in lowered):
             icon = "city"
-
-        # DEFAULT → airport icon (frontend will handle)
         else:
             icon = "default"
 
